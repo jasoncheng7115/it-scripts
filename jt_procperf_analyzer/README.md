@@ -2,6 +2,20 @@
 
 ## 🎉 最新版本
 
+### Windows v2.12.0 (2026-12-27)
+- 🆕 **依 CPU 核心收集**：加上 `-PerCore`，記錄每一顆核心的使用率
+- 🆕 新增欄位 `LogicalProcessors`、`MaxThreadCPUPercent`、`CoreCPUPercents`
+- ✅ 大幅降低收集時的 CPU 用量：一次系統呼叫取得所有 Process，不再每次取樣都查 WMI
+- ✅ 取樣間隔準確：等待時間會扣掉收集花的時間
+- 🐛 修正 `CPUPercent` 只記到一小段時間，改成整個取樣間隔的平均
+- 🐛 修正 `ServiceNames` 一直是空的
+
+### Linux v1.1.0 (2026-12-27)
+- 🆕 **依 CPU 核心收集**：加上 `--per-core`，新增欄位與 Windows 版相同
+- ✅ 大幅降低收集時的 CPU 用量：全部用 Bash 內建功能讀 `/proc`，不再啟動外部程式
+- 🐛 修正命令列含逗號時，後面的欄位整列錯位
+- ⚠️ 需要 Bash 4.2 或更新版本
+
 ### Windows v2.11.0 (2025-12-21)
 - 🆕 **新增 IOPS 監控**：IOReadOpsSec / IOWriteOpsSec
 - ✅ 從 WMI 讀取 ReadOperationCount 和 WriteOperationCount
@@ -22,9 +36,9 @@
 
 | 平台 | 腳本檔案 | 狀態 | 最新更新 |
 |-----|---------|------|---------|
-| **Windows** | `jt_procperf_analyzer.ps1` | ✅ v2.11.0 | 🆕 IOPS 監控 |
-| **Linux** | `jt_procperf_analyzer.sh` | ✅ v1.0.16 | 🆕 移除 bc 依賴 |
-| **欄位對照** | [欄位對照表](./FIELD_MAPPING.md) | ✅ 完整 | 37+7 混合欄位 |
+| **Windows** | `jt_procperf_analyzer.ps1` | ✅ v2.12.0 | 🆕 依 CPU 核心收集 |
+| **Linux** | `jt_procperf_analyzer.sh` | ✅ v1.1.0 | 🆕 依 CPU 核心收集 |
+| **欄位對照** | [欄位對照表](./FIELD_MAPPING.md) | ✅ 完整 | 共用欄位＋Linux 專屬欄位 |
 
 ---
 
@@ -107,7 +121,7 @@ Unblock-File -Path .\jt_procperf_analyzer.ps1
 
 **系統需求**
 - **作業系統**: 任何 Linux 發行版（需支援 `/proc` 檔案系統）
-- **Shell**: Bash 4.0 或更新版本
+- **Shell**: Bash 4.2 或更新版本
 - **工具**: `awk`、`date`（POSIX 標準工具，預載）
 - **權限**: 一般使用者（建議用 root 取得完整資訊）
 
@@ -206,7 +220,21 @@ bash jt_procperf_analyzer.sh -d 360 -i 60 -f json
 bash jt_procperf_analyzer.sh -d 5 -i 5 --quiet
 ```
 
-### 範例 5: 靜默模式（適合排程任務）
+### 範例 5: 依 CPU 核心收集
+
+多核心主機上，用滿一顆核心的程式在 `CPUPercent` 只會顯示一小部分（8 核心時約 12.5%）。加上這個參數，可以看出是哪幾顆核心忙、哪支程式有執行緒用滿一顆核心。
+
+**Windows:**
+```powershell
+.\jt_procperf_analyzer.ps1 -D 10 -I 15 -PerCore
+```
+
+**Linux:**
+```bash
+bash jt_procperf_analyzer.sh -d 10 -i 15 --per-core
+```
+
+### 範例 6: 靜默模式（適合排程任務）
 
 **Windows:**
 ```powershell
@@ -376,7 +404,10 @@ Timestamp,ProcessName,ProcessID,CPUPercent,WorkingSetMB,PrivateMemoryMB,...
 - `ProductVersion` - 程式版本
 
 ### CPU 指標
-- `CPUPercent` - CPU 使用率（%）
+- `CPUPercent` - CPU 使用率（%），整台主機的所有邏輯處理器合計為 100%
+- `LogicalProcessors` - 邏輯處理器數量
+- `MaxThreadCPUPercent` - 最忙的一條執行緒的 CPU 使用率，一顆核心為 100%；讀不到時是空的（需要 `-PerCore` 或 `--per-core`）
+- `CoreCPUPercents` - 各核心使用率，格式 `0=12.5;1=98.0`，只寫在每次取樣的第一列（需要 `-PerCore` 或 `--per-core`）
 - `CPUTimeTotalSec` - 累積 CPU 時間（秒）
 - `UserTimeSec` - 使用者模式時間
 - `PrivilegedTimeSec` - 核心模式時間
@@ -617,8 +648,8 @@ Restart-Service -Name "Winmgmt" -Force
 - **授權**: MIT License
 - **作者**: Jason Cheng (Jason Tools)
 - **版本**:
-  - Windows: v2.11.0 (2025-12-21) - 新增 IOPS 監控
-  - Linux: v1.0.16 (2025-12-21) - 移除 bc 依賴
+  - Windows: v2.12.0 (2026-12-27) - 依 CPU 核心收集、降低 CPU 用量
+  - Linux: v1.1.0 (2026-12-27) - 依 CPU 核心收集、降低 CPU 用量
 
 ### 意見回饋與問題回報
 

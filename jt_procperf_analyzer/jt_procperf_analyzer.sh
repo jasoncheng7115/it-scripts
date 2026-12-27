@@ -5,9 +5,9 @@
 ################################################################################
 #
 # Name:     JT Process Performance Analyzer (Linux Version)
-# Version:  1.0.16
+# Version:  1.1.0
 # Author:   Jason Cheng (Jason Tools)
-# Date:     2025-12-21
+# Date:     2026-12-27
 # Purpose:  Linux Process performance monitoring and analysis tool
 #
 # Description:
@@ -16,7 +16,7 @@
 #
 # Compatibility:
 #   - Uses /proc filesystem, compatible with all Linux distributions
-#   - Requires Bash 4.0+ (for associative arrays)
+#   - Requires Bash 4.2+
 #   - Recommended to run as root for complete information
 #
 # Differences from Windows version:
@@ -27,9 +27,9 @@
 ################################################################################
 
 # Version information
-readonly VERSION="1.0.16"
-readonly VERSION_NOTE="Remove bc dependency - use only POSIX standard tools"
-readonly VERSION_DATE="2025-12-21"
+readonly VERSION="1.1.0"
+readonly VERSION_NOTE="Per-core CPU usage (--per-core), collection no longer spawns external programs"
+readonly VERSION_DATE="2026-12-27"
 readonly AUTHOR="Jason Cheng (Jason Tools)"
 
 # Color definitions
@@ -54,26 +54,32 @@ MINIMUM_MEMORY_MB=0
 QUIET_MODE=false
 DEBUG_MODE=false
 GROUP_BY_NAME=false
+PER_CORE=false
 
-# Performance data storage (associative arrays)
-declare -A LAST_CPU_MEASUREMENTS
-declare -A LAST_IO_MEASUREMENTS
-declare -A LAST_MEMORY_MEASUREMENTS
+# Previous sample of every process: "starttime uptime_ms jiffies read_bytes write_bytes syscr syscw rss_x100 fds"
+declare -A LAST_SAMPLE
+declare -A LAST_SEEN           # pid -> iteration, to forget processes that have ended
 
-# Cache for repeated lookups
-declare -A USERNAME_CACHE
-BOOT_TIME=""
-NUM_PROCESSORS=""
+# Per-core data (--per-core)
+declare -A LAST_CORE_TOTAL
+declare -A LAST_CORE_IDLE
+declare -A THREAD_MAX          # pid -> busiest thread since last sample (one core = 100%)
+CORE_PENDING=""                # this sample's per-core string, written on its first row only
+THREAD_STATE=""                # thread baselines of the previous sample
 
-# Return values for functions (to avoid subshell issues with command substitution)
+# Cache for values that do not change while a process lives
+declare -A USERNAME_CACHE      # uid -> name
+declare -A PATH_CACHE          # pid -> "starttime:comm|path" (exec keeps the start time but changes comm)
+declare -A START_CACHE         # pid -> "starttime|YYYY-mm-dd HH:MM:SS"
+declare -a STATUS_LINES        # number of lines in /proc/<pid>/status -> line numbers we need
+BOOT_TIME=0
+NUM_PROCESSORS=1
+CLOCK_TICKS=100
+
+# Functions return through this variable: $(...) would fork a subshell for every value
 RETURN_VALUE=""
-RETURN_IO_READ_KB_SEC=""
-RETURN_IO_WRITE_KB_SEC=""
-RETURN_IO_READ_OPS_SEC=""
-RETURN_IO_WRITE_OPS_SEC=""
-RETURN_MEMORY_GROWTH=""
-RETURN_FD_GROWTH=""
-RETURN_POSSIBLE_LEAK=""
+OUTPUT_BUFFER=""
+SAMPLE_TIMESTAMP=""
 
 # Statistics
 TOTAL_ITERATIONS=0
@@ -84,34 +90,6 @@ ERROR_COUNT=0
 ################################################################################
 # Helper Functions
 ################################################################################
-
-# Fast division (avoid bc for simple calculations)
-# Usage: fast_div numerator denominator decimals
-fast_div() {
-    local num="$1"
-    local den="$2"
-    local dec="${3:-2}"
-
-    if [[ $den -eq 0 ]]; then
-        echo "0"
-        return
-    fi
-
-    # For integer division with decimals
-    local multiplier=1
-    case $dec in
-        1) multiplier=10 ;;
-        2) multiplier=100 ;;
-        3) multiplier=1000 ;;
-        *) multiplier=100 ;;
-    esac
-
-    local result=$(( (num * multiplier) / den ))
-    local int_part=$((result / multiplier))
-    local dec_part=$((result % multiplier))
-
-    printf "%d.%0${dec}d" "$int_part" "$dec_part"
-}
 
 # Print colored messages
 print_message() {
@@ -142,7 +120,7 @@ print_message() {
 show_help() {
     cat << 'EOF'
 ================================================================================
-  JT Process Performance Analyzer (Linux) v1.0.7
+  JT Process Performance Analyzer (Linux) v1.1.0
   Author: Jason Cheng (Jason Tools)
 ================================================================================
 
@@ -167,6 +145,8 @@ Common Options:
   --min-memory <MB>            Only collect memory > N MB processes (no default, collects all)
 
   --group-by-name              Merge multiple instances by process name
+  --per-core                   Also collect usage of every CPU core, and the busiest
+                               thread of every process (see "Per-core fields")
   --quiet                      Quiet mode (no progress output)
   --debug                      Debug mode (verbose output)
   -h, --help                   Show this help
@@ -181,6 +161,9 @@ Examples:
   # Exclude system processes, output JSON format
   ./jt_procperf_analyzer.sh --exclude "systemd" --exclude "kworker*" -f json
 
+  # Find a process that saturates a single core
+  ./jt_procperf_analyzer.sh -d 30 -i 15 --per-core
+
   # Only monitor high CPU processes (>5%)
   ./jt_procperf_analyzer.sh --min-cpu 5 -d 120
 
@@ -190,6 +173,13 @@ Field Description:
     Memory: WorkingSetMB, PrivateMemoryMB, VirtualMemoryMB, PeakWorkingSetMB
     I/O: IOReadKBSec, IOWriteKBSec, IOReadOpsSec, IOWriteOpsSec
     Other: ThreadCount, HandleCount(FD), Owner, SessionID
+
+  Per-core fields:
+    LogicalProcessors: CPU count that CPUPercent is divided by (always present)
+    MaxThreadCPUPercent: busiest single thread, one core = 100% (--per-core)
+    CoreCPUPercents: "core=percent;..." for the whole host, written only on the
+                     first row of each sample (--per-core)
+    Usage of one process on each core is NOT available from /proc.
 
   Linux-specific fields:
     Nice: Scheduling priority (-20 to 19)
@@ -202,7 +192,7 @@ Field Description:
 
 Notes:
   - Recommended to run as root for complete process information
-  - Requires Bash 4.0+ (associative arrays support)
+  - Requires Bash 4.2+
   - Output file is created immediately and written in real-time
 
 ================================================================================
@@ -214,8 +204,8 @@ check_environment() {
     print_message "info" "Checking environment..."
 
     # Check Bash version
-    if [[ "${BASH_VERSINFO[0]}" -lt 4 ]]; then
-        print_message "error" "Bash 4.0 or newer required (current: $BASH_VERSION)"
+    if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 402 )); then
+        print_message "error" "Bash 4.2 or newer required (current: $BASH_VERSION)"
         exit 1
     fi
 
@@ -287,351 +277,88 @@ get_output_filepath() {
 # Process Information Reading Functions
 ################################################################################
 
-# Read /proc/[pid]/stat
-read_proc_stat() {
-    local pid="$1"
-    local stat_file="/proc/$pid/stat"
-
-    [[ ! -f "$stat_file" ]] && return 1
-
-    # Read entire line
-    local stat_line
-    stat_line=$(cat "$stat_file" 2>/dev/null) || return 1
-
-    # Parse using pure bash (handle parentheses in comm)
-    # Format: pid (comm) state ppid ...
-    # comm can contain spaces and special chars, enclosed in ()
-
-    # Extract PID (first field before '(')
-    local extracted_pid="${stat_line%% (*}"
-
-    # Find comm (between first '(' and last ')')
-    local temp="${stat_line#*(}"
-    local comm="(${temp%)*})"
-
-    # Get fields after last ')'
-    local rest="${stat_line##*) }"
-
-    # Parse remaining fields into array
-    local fields=($rest)
-
-    # Output required fields (matching awk version)
-    printf "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n" \
-        "$extracted_pid" \
-        "$comm" \
-        "${fields[0]}" \
-        "${fields[1]}" \
-        "${fields[10]}" \
-        "${fields[11]}" \
-        "${fields[12]}" \
-        "${fields[13]}" \
-        "${fields[15]}" \
-        "${fields[16]}" \
-        "${fields[17]}" \
-        "${fields[19]}" \
-        "${fields[8]}" \
-        "${fields[10]}" \
-        "${fields[3]}"
+# Quote a CSV field when it contains a comma, a quote or a line break
+# (command lines often do; unquoted they shift every column after them)
+csv_quote() {
+    local s="$1"
+    if [[ "$s" == *[,\"$'\n\r']* ]]; then
+        [[ "$s" == *$'\n'* ]] && s="${s//$'\n'/ }"
+        [[ "$s" == *$'\r'* ]] && s="${s//$'\r'/ }"
+        s="\"${s//\"/\"\"}\""
+    fi
+    RETURN_VALUE="$s"
 }
 
-# Read /proc/[pid]/status
-read_proc_status() {
-    local pid="$1"
-    local status_file="/proc/$pid/status"
+# Usage of every core since the previous call -> CORE_PENDING ("0=12.5;1=100.0")
+# idle and iowait both count as not busy. The first call only sets the baseline.
+collect_core_usage() {
+    CORE_PENDING=""
+    local name user nice system idle iowait irq softirq steal rest
+    while read -r name user nice system idle iowait irq softirq steal rest; do
+        [[ "$name" == cpu[0-9]* ]] || continue
+        local core="${name#cpu}"
+        local not_busy=$((idle + ${iowait:-0}))
+        # guest time is already included in user/nice
+        local total=$((user + nice + system + not_busy + ${irq:-0} + ${softirq:-0} + ${steal:-0}))
+        if [[ -n "${LAST_CORE_TOTAL[$core]}" ]]; then
+            local dt=$((total - LAST_CORE_TOTAL[$core]))
+            local di=$((not_busy - LAST_CORE_IDLE[$core]))
+            if [[ $dt -gt 0 ]]; then
+                # iowait may go backwards on some kernels
+                [[ $di -lt 0 ]] && di=0
+                [[ $di -gt $dt ]] && di=$dt
+                local pct
+                fixed pct $(((dt - di) * 1000 / dt)) 1
+                CORE_PENDING+="${CORE_PENDING:+;}${core}=$pct"
+            fi
+        fi
+        LAST_CORE_TOTAL[$core]=$total
+        LAST_CORE_IDLE[$core]=$not_busy
+    done < /proc/stat
+}
 
-    [[ ! -f "$status_file" ]] && return 1
+# Busiest thread of every process since the previous call -> THREAD_MAX[pid]
+# One pass over all threads in awk; reading them in bash would take seconds.
+collect_thread_max() {
+    THREAD_MAX=()
+    local now hz="$CLOCK_TICKS"
+    read -r now _ < /proc/uptime
 
-    # Use pure bash to parse (much faster than awk subprocess)
-    local name="" state="" uid="0" gid="0"
-    local vmsize="0" vmrss="0" vmhwm="0" vmswap="0"
-    local rssanon="0" rssfile="0" rssshmem="0" threads="0"
-    local vol_cs="0" nonvol_cs="0"
-
-    local line key value
-    while IFS=$':\t ' read -r key value _ ; do
-        case "$key" in
-            Name) name="$value" ;;
-            State) state="$value" ;;
-            Uid) uid="$value" ;;
-            Gid) gid="$value" ;;
-            VmSize) vmsize="$value" ;;
-            VmRSS) vmrss="$value" ;;
-            VmHWM) vmhwm="$value" ;;
-            VmSwap) vmswap="$value" ;;
-            RssAnon) rssanon="$value" ;;
-            RssFile) rssfile="$value" ;;
-            RssShmem) rssshmem="$value" ;;
-            Threads) threads="$value" ;;
-            voluntary_ctxt_switches) vol_cs="$value" ;;
-            nonvoluntary_ctxt_switches) nonvol_cs="$value" ;;
+    local tag a b c new_state="T $now"$'\n'
+    while read -r tag a b c; do
+        case "$tag" in
+            M) THREAD_MAX[$a]="$b" ;;
+            S) new_state+="S $a $b $c"$'\n' ;;
         esac
-    done < "$status_file" 2>/dev/null
-
-    # Output in same order as before
-    printf "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n" \
-        "$name" "$state" "$uid" "$gid" "$vmsize" "$vmrss" "$vmhwm" "$vmswap" \
-        "$rssanon" "$rssfile" "$rssshmem" "$threads" "$vol_cs" "$nonvol_cs"
-}
-
-# Read /proc/[pid]/io
-read_proc_io() {
-    local pid="$1"
-    local io_file="/proc/$pid/io"
-
-    [[ ! -f "$io_file" ]] && return 1
-
-    # Use pure bash to parse (much faster than awk subprocess)
-    local read_bytes="0" write_bytes="0" syscr="0" syscw="0"
-
-    local line key value
-    while IFS=$': \t' read -r key value _ ; do
-        case "$key" in
-            read_bytes) read_bytes="$value" ;;
-            write_bytes) write_bytes="$value" ;;
-            syscr) syscr="$value" ;;
-            syscw) syscw="$value" ;;
-        esac
-    done < "$io_file" 2>/dev/null
-
-    printf "%s\n%s\n%s\n%s\n" "$read_bytes" "$write_bytes" "$syscr" "$syscw"
-}
-
-# Get process full path
-get_process_path() {
-    local pid="$1"
-    local exe_link="/proc/$pid/exe"
-
-    if [[ -L "$exe_link" ]]; then
-        readlink "$exe_link" 2>/dev/null || echo ""
-    else
-        echo ""
-    fi
-}
-
-# Get process command line
-get_process_cmdline() {
-    local pid="$1"
-    local cmdline_file="/proc/$pid/cmdline"
-
-    if [[ -f "$cmdline_file" ]]; then
-        # Use tr to replace null bytes with spaces (avoids bash warning)
-        local cmdline=$(tr '\0' ' ' < "$cmdline_file" 2>/dev/null | sed 's/ $//')
-        echo "$cmdline"
-    else
-        echo ""
-    fi
-}
-
-# Get file descriptor count (optimized)
-get_fd_count() {
-    local pid="$1"
-    local fd_dir="/proc/$pid/fd"
-
-    if [[ -d "$fd_dir" ]]; then
-        # Use array expansion (much faster than ls | wc)
-        local fds=("$fd_dir"/*)
-        # Check if files actually exist (glob may return pattern if no match)
-        if [[ -e "${fds[0]}" ]]; then
-            echo "${#fds[@]}"
-        else
-            echo "0"
-        fi
-    else
-        echo "0"
-    fi
-}
-
-# Get username from UID (cached)
-get_username() {
-    local uid="$1"
-
-    # Check cache first
-    if [[ -n "${USERNAME_CACHE[$uid]}" ]]; then
-        echo "${USERNAME_CACHE[$uid]}"
-        return
-    fi
-
-    # Lookup and cache
-    local username=$(getent passwd "$uid" 2>/dev/null | cut -d: -f1)
-    if [[ -z "$username" ]]; then
-        username="uid:$uid"
-    fi
-
-    USERNAME_CACHE[$uid]="$username"
-    echo "$username"
-}
-
-# Calculate CPU percentage
-calculate_cpu_percent() {
-    local pid="$1"
-    local current_utime="$2"
-    local current_stime="$3"
-    local current_time="$4"
-
-    local cpu_percent=0
-    local key="cpu_${pid}"
-
-    if [[ -n "${LAST_CPU_MEASUREMENTS[$key]}" ]]; then
-        IFS=',' read -r last_time last_total <<< "${LAST_CPU_MEASUREMENTS[$key]}"
-
-        local current_total=$((current_utime + current_stime))
-        # Use awk for decimal subtraction (current_time has decimals from date +%s.%N)
-        local time_diff=$(awk "BEGIN {printf \"%.0f\", $current_time - $last_time}")
-        local cpu_diff=$((current_total - last_total))
-
-        # DEBUG: Log CPU calculation for PID 1
-        if [[ "$pid" == "1" ]] && [[ "$DEBUG_MODE" == "true" ]]; then
-            echo "DEBUG CPU: current_time=$current_time, last_time=$last_time, time_diff=$time_diff" >&2
-            echo "DEBUG CPU: current_total=$current_total, last_total=$last_total, cpu_diff=$cpu_diff" >&2
-            echo "DEBUG CPU: NUM_PROCESSORS=${NUM_PROCESSORS:-unset}" >&2
-        fi
-
-        # Check for PID reuse (CPU time decreased)
-        if [[ $cpu_diff -lt 0 ]]; then
-            print_message "debug" "PID $pid reuse detected (CPU time decreased), resetting measurements"
-            unset "LAST_CPU_MEASUREMENTS[$key]"
-            cpu_percent=0
-        elif [[ $time_diff -gt 0 ]]; then
-            # CPU percent calculation:
-            # - cpu_diff is in jiffies (USER_HZ=100, i.e., 100 jiffies = 1 second)
-            # - time_diff is in seconds (from date +%s.%N, but truncated to integer)
-            # - Formula: CPU% = (cpu_diff / USER_HZ / time_diff) * 100 / num_processors
-            #          = (cpu_diff / 100 / time_diff) * 100 / num_processors
-            #          = cpu_diff / (time_diff * num_processors)
-            # Cache num_processors (doesn't change during execution)
-            if [[ -z "$NUM_PROCESSORS" ]]; then
-                NUM_PROCESSORS=$(nproc)
-            fi
-            cpu_percent=$(fast_div "$cpu_diff" "$((time_diff * NUM_PROCESSORS))" 2)
-
-            # DEBUG: Log calculated CPU
-            if [[ "$pid" == "1" ]] && [[ "$DEBUG_MODE" == "true" ]]; then
-                echo "DEBUG CPU: Calculated cpu_percent=$cpu_percent" >&2
-            fi
-        else
-            # DEBUG: time_diff is 0
-            if [[ "$pid" == "1" ]] && [[ "$DEBUG_MODE" == "true" ]]; then
-                echo "DEBUG CPU: time_diff is 0, cannot calculate CPU%" >&2
-            fi
-        fi
-    fi
-
-    # Store current measurement
-    local new_value="$current_time,$((current_utime + current_stime))"
-    LAST_CPU_MEASUREMENTS[$key]="$new_value"
-
-    # Return via global variable to avoid subshell issues with command substitution
-    RETURN_VALUE="$cpu_percent"
-}
-
-# Calculate I/O rates
-calculate_io_rates() {
-    local pid="$1"
-    local current_read_bytes="$2"
-    local current_write_bytes="$3"
-    local current_syscr="$4"
-    local current_syscw="$5"
-    local current_time="$6"
-
-    local read_kb_sec=0
-    local write_kb_sec=0
-    local read_ops_sec=0
-    local write_ops_sec=0
-    local key="io_${pid}"
-
-    if [[ -n "${LAST_IO_MEASUREMENTS[$key]}" ]]; then
-        IFS=',' read -r last_time last_read last_write last_syscr last_syscw <<< "${LAST_IO_MEASUREMENTS[$key]}"
-
-        # Use awk for decimal subtraction (current_time has decimals from date +%s.%N)
-        local time_diff=$(awk "BEGIN {printf \"%.0f\", $current_time - $last_time}")
-        local read_diff=$((current_read_bytes - last_read))
-        local write_diff=$((current_write_bytes - last_write))
-        local syscr_diff=$((current_syscr - last_syscr))
-        local syscw_diff=$((current_syscw - last_syscw))
-
-        # Check for PID reuse (I/O counters decreased)
-        if [[ $read_diff -lt 0 ]] || [[ $write_diff -lt 0 ]]; then
-            print_message "debug" "PID $pid reuse detected (I/O counters decreased), resetting measurements"
-            unset "LAST_IO_MEASUREMENTS[$key]"
-        elif [[ $time_diff -gt 0 ]]; then
-            if [[ $read_diff -gt 0 ]]; then
-                read_kb_sec=$(fast_div "$read_diff" "$((1024 * time_diff))" 1)
-            fi
-            if [[ $write_diff -gt 0 ]]; then
-                write_kb_sec=$(fast_div "$write_diff" "$((1024 * time_diff))" 1)
-            fi
-            if [[ $syscr_diff -gt 0 ]]; then
-                read_ops_sec=$(fast_div "$syscr_diff" "$time_diff" 1)
-            fi
-            if [[ $syscw_diff -gt 0 ]]; then
-                write_ops_sec=$(fast_div "$syscw_diff" "$time_diff" 1)
-            fi
-        fi
-    fi
-
-    # Store current measurement
-    LAST_IO_MEASUREMENTS[$key]="$current_time,$current_read_bytes,$current_write_bytes,$current_syscr,$current_syscw"
-
-    # Return via global variables to avoid subshell issues with command substitution
-    RETURN_IO_READ_KB_SEC="$read_kb_sec"
-    RETURN_IO_WRITE_KB_SEC="$write_kb_sec"
-    RETURN_IO_READ_OPS_SEC="$read_ops_sec"
-    RETURN_IO_WRITE_OPS_SEC="$write_ops_sec"
-}
-
-# Calculate memory leak indicators
-calculate_memory_leak_indicators() {
-    local pid="$1"
-    local current_rss_mb="$2"
-    local current_fd_count="$3"
-    local current_time="$4"
-
-    local memory_growth_mb_per_min=0
-    local fd_growth_per_min=0
-    local possible_leak=false
-    local key="mem_${pid}"
-
-    if [[ -n "${LAST_MEMORY_MEASUREMENTS[$key]}" ]]; then
-        IFS=',' read -r last_time last_rss last_fd <<< "${LAST_MEMORY_MEASUREMENTS[$key]}"
-
-        # Use awk for decimal subtraction (current_time has decimals from date +%s.%N)
-        local time_diff_sec=$(awk "BEGIN {printf \"%.0f\", $current_time - $last_time}")
-        local fd_diff=$((current_fd_count - last_fd))
-
-        # Check for PID reuse or calculate growth rates
-        if [[ $time_diff_sec -gt 0 ]]; then
-            # Calculate RSS diff (may have decimals from fast_div)
-            local rss_diff=$(awk "BEGIN {printf \"%.2f\", $current_rss_mb - $last_rss}")
-
-            # Check for PID reuse (memory significantly decreased)
-            local rss_int=${rss_diff%.*}  # Get integer part
-            if [[ ${rss_int#-} -gt 100 ]] && [[ $rss_int -lt 0 ]]; then
-                print_message "debug" "PID $pid reuse detected (memory significantly decreased), resetting measurements"
-                unset "LAST_MEMORY_MEASUREMENTS[$key]"
-            else
-                # Calculate growth per minute: (growth / seconds) * 60
-                memory_growth_mb_per_min=$(awk "BEGIN {printf \"%.2f\", ($rss_diff / $time_diff_sec) * 60}")
-                fd_growth_per_min=$(awk "BEGIN {printf \"%.2f\", ($fd_diff / $time_diff_sec) * 60}")
-
-                # Memory leak detection logic (compare integer parts for speed)
-                local mem_growth_int=${memory_growth_mb_per_min%.*}
-                local fd_growth_int=${fd_growth_per_min%.*}
-                if [[ ${mem_growth_int#-} -gt 5 ]] && [[ $mem_growth_int -gt 0 ]]; then
-                    possible_leak=true
-                elif [[ ${fd_growth_int#-} -gt 10 ]] && [[ $fd_growth_int -gt 0 ]]; then
-                    possible_leak=true
-                fi
-            fi
-        fi
-    fi
-
-    # Store current measurement
-    LAST_MEMORY_MEASUREMENTS[$key]="$current_time,$current_rss_mb,$current_fd_count"
-
-    # Return via global variables to avoid subshell issues with command substitution
-    RETURN_MEMORY_GROWTH="$memory_growth_mb_per_min"
-    RETURN_FD_GROWTH="$fd_growth_per_min"
-    RETURN_POSSIBLE_LEAK="$possible_leak"
+    done < <(
+        {
+            printf '%s' "$THREAD_STATE"
+            printf '%s\0' /proc/[0-9]*/task/[0-9]*/stat | xargs -0 grep -H "" 2>/dev/null
+        } | awk -v now="$now" -v hz="$hz" '
+            $1 == "T" { before = $2; next }
+            $1 == "S" { last[$2] = $3; seen[$4] = 1; next }
+            {
+                split($1, p, "/"); pid = p[3]; key = pid "/" p[5]
+                # The thread name may contain spaces and parentheses: cut at the last ") "
+                line = $0; while ((i = index(line, ") ")) > 0) line = substr(line, i + 2)
+                split(line, f, " "); ticks = f[12] + f[13]
+                print "S", key, ticks, pid
+                # A process first seen now has no baseline: leave it out instead of reporting 0.
+                # A new thread of a known process started after the baseline, so all its time counts.
+                if (!(pid in seen) || now <= before) next
+                d = ticks - ((key in last) ? last[key] : 0)
+                if (d < 0) d = 0
+                if (!(pid in max) || d > max[pid]) max[pid] = d
+            }
+            END {
+                for (pid in max) {
+                    v = max[pid] / hz / (now - before) * 100
+                    # A thread cannot exceed one core; anything above is clock-tick rounding
+                    printf "M %s %.1f\n", pid, (v > 100 ? 100 : v)
+                }
+            }'
+    )
+    THREAD_STATE="$new_state"
 }
 
 ################################################################################
@@ -690,180 +417,196 @@ match_pattern() {
 # Main Collection Function
 ################################################################################
 
-# Collect metrics for a single process
-# Writes directly to file to avoid subshell overhead
-collect_process_metrics() {
-    local pid="$1"
-    local is_warmup="$2"
-    local current_time="$3"
-    local cached_timestamp="$4"
-    local cached_current_epoch="$5"
-    local output_file="$6"
-
-    # Read /proc/[pid]/stat directly (avoid function call overhead)
-    local stat_file="/proc/$pid/stat"
-    [[ ! -f "$stat_file" ]] && return 1
-
-    local stat_line
-    stat_line=$(cat "$stat_file" 2>/dev/null)
-
-    # Check if stat_line is empty
-    if [[ -z "$stat_line" ]]; then
-        echo "ERROR: Empty stat_line for PID $pid" >&2
-        return 1
-    fi
-
-    # Parse stat format: pid (comm) state ppid ...
-    # Extract fields using bash string manipulation
-    local extracted_pid="${stat_line%% (*}"
-    local temp="${stat_line#*(}"
-    local comm="${temp%%)*}"  # Remove trailing ) and everything after
-    local rest="${stat_line##*) }"
-
-    # Verify parsing succeeded
-    if [[ -z "$comm" ]] || [[ -z "$rest" ]]; then
-        echo "ERROR: Parsing failed for PID $pid - comm=[$comm], rest_len=${#rest}" >&2
-        return 1
-    fi
-
-    # DEBUG: Check if parsing worked
-    if [[ "$DEBUG_MODE" == "true" ]] && [[ "$pid" == "1" ]]; then
-        echo "DEBUG: stat_line=[$stat_line]" >&2
-        echo "DEBUG: comm=[$comm]" >&2
-        echo "DEBUG: rest=[$rest]" >&2
-    fi
-
-    # Parse remaining fields into array
-    # After "pid (comm) ", fields are: state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime ...
-    local stat_fields=($rest)
-    local state="${stat_fields[0]}"
-    local ppid="${stat_fields[1]}"
-    local session="${stat_fields[3]}"
-    local minflt="${stat_fields[7]}"
-    local majflt="${stat_fields[9]}"
-    local utime="${stat_fields[11]}"
-    local stime="${stat_fields[12]}"
-    local priority="${stat_fields[15]}"
-    local nice="${stat_fields[16]}"
-    local num_threads="${stat_fields[17]}"
-    local starttime="${stat_fields[19]}"
-
-    # DEBUG: Check parsed values
-    if [[ "$DEBUG_MODE" == "true" ]] && [[ "$pid" == "1" ]]; then
-        echo "DEBUG: state=[$state], nice=[$nice], priority=[$priority], num_threads=[$num_threads]" >&2
-    fi
-
-    # Read /proc/[pid]/status directly (inline parsing)
-    local status_file="/proc/$pid/status"
-    local uid="0" vmsize_kb="0" vmrss_kb="0" vmhwm_kb="0" vmswap_kb="0"
-    local rssanon_kb="0" rssfile_kb="0" rssshmem_kb="0"
-    local vol_cs="0" nonvol_cs="0"
-
-    if [[ -f "$status_file" ]]; then
-        local line key value
-        while IFS=$':\t ' read -r key value _ ; do
-            case "$key" in
-                Uid) uid="$value" ;;
-                VmSize) vmsize_kb="$value" ;;
-                VmRSS) vmrss_kb="$value" ;;
-                VmHWM) vmhwm_kb="$value" ;;
-                VmSwap) vmswap_kb="$value" ;;
-                RssAnon) rssanon_kb="$value" ;;
-                RssFile) rssfile_kb="$value" ;;
-                RssShmem) rssshmem_kb="$value" ;;
-                voluntary_ctxt_switches) vol_cs="$value" ;;
-                nonvoluntary_ctxt_switches) nonvol_cs="$value" ;;
-            esac
-        done < "$status_file" 2>/dev/null
-    fi
-
-    # Read /proc/[pid]/io directly (inline parsing)
-    local io_file="/proc/$pid/io"
-    local read_bytes="0" write_bytes="0" syscr="0" syscw="0"
-
-    if [[ -f "$io_file" ]]; then
-        local line key value
-        while IFS=$': \t' read -r key value _ ; do
-            case "$key" in
-                read_bytes) read_bytes="$value" ;;
-                write_bytes) write_bytes="$value" ;;
-                syscr) syscr="$value" ;;
-                syscw) syscw="$value" ;;
-            esac
-        done < "$io_file" 2>/dev/null
-    fi
-
-    # Get other information
-    local process_path=$(get_process_path "$pid")
-    local cmdline=$(get_process_cmdline "$pid")
-    local fd_count=$(get_fd_count "$pid")
-    local username=$(get_username "$uid")
-
-    # Calculate derived values
-    # IMPORTANT: Call directly without $() to avoid subshell that would lose LAST_CPU_MEASUREMENTS updates
-    calculate_cpu_percent "$pid" "$utime" "$stime" "$current_time"
-    local cpu_percent="$RETURN_VALUE"
-    local cpu_total_sec=$(fast_div $((utime + stime)) 100 2)
-    local user_time_sec=$(fast_div "$utime" 100 2)
-    local kernel_time_sec=$(fast_div "$stime" 100 2)
-
-    local vmsize_mb=$(fast_div "$vmsize_kb" 1024 2)
-    local vmrss_mb=$(fast_div "$vmrss_kb" 1024 2)
-    local vmhwm_mb=$(fast_div "$vmhwm_kb" 1024 2)
-    local vmswap_mb=$(fast_div "$vmswap_kb" 1024 2)
-    local rssanon_mb=$(fast_div "$rssanon_kb" 1024 2)
-    local rssfile_mb=$(fast_div "$rssfile_kb" 1024 2)
-    local rssshmem_mb=$(fast_div "$rssshmem_kb" 1024 2)
-
-    # IMPORTANT: Call directly without $() to avoid subshell that would lose LAST_IO_MEASUREMENTS updates
-    calculate_io_rates "$pid" "$read_bytes" "$write_bytes" "$syscr" "$syscw" "$current_time"
-    local read_kb_sec="$RETURN_IO_READ_KB_SEC"
-    local write_kb_sec="$RETURN_IO_WRITE_KB_SEC"
-    local read_ops_sec="$RETURN_IO_READ_OPS_SEC"
-    local write_ops_sec="$RETURN_IO_WRITE_OPS_SEC"
-
-    # Calculate total I/O (handle decimal values)
-    local data_kb_sec
-    if [[ "$read_kb_sec" == "0" ]] && [[ "$write_kb_sec" == "0" ]]; then
-        data_kb_sec="0"
+# Fixed-point output without awk/bc: fixed <variable> <integer> <decimals>
+#   fixed x 1234 2  ->  x=12.34      fixed x -5 1  ->  x=-0.5
+fixed() {
+    local v="$2" sign=""
+    if (( v < 0 )); then sign="-"; v=$((-v)); fi
+    if [[ "$3" == 1 ]]; then
+        printf -v "$1" '%s%d.%01d' "$sign" $((v / 10)) $((v % 10))
     else
-        # Use awk for decimal addition (faster than bc)
-        data_kb_sec=$(awk "BEGIN {printf \"%.1f\", $read_kb_sec + $write_kb_sec}")
+        printf -v "$1" '%s%d.%02d' "$sign" $((v / 100)) $((v % 100))
+    fi
+}
+
+# Milliseconds since boot
+read_uptime_ms() {
+    local up
+    read -r up _ < /proc/uptime
+    RETURN_VALUE=$((10#${up/./} * 10))
+}
+
+lookup_username() {
+    local uid="$1"
+    if [[ -z "${USERNAME_CACHE[$uid]}" ]]; then
+        local entry
+        entry=$(getent passwd "$uid" 2>/dev/null)
+        USERNAME_CACHE[$uid]="${entry%%:*}"
+        [[ -z "${USERNAME_CACHE[$uid]}" ]] && USERNAME_CACHE[$uid]="uid:$uid"
+    fi
+    RETURN_VALUE="${USERNAME_CACHE[$uid]}"
+}
+
+# Collect one process and append its row to OUTPUT_BUFFER.
+# Everything here is a bash builtin. The only external programs are readlink and getent,
+# once per new process or user.
+# mapfile reads a whole file in one go; "read" in a loop would re-read /proc files many times.
+collect_process_metrics() {
+    local pid="$1" is_warmup="$2"
+    local lines
+
+    # Time and CPU counters are read back to back, so CPU% is not distorted by how long a sample takes
+    read_uptime_ms
+    local now_ms="$RETURN_VALUE"
+    mapfile -t lines 2>/dev/null < "/proc/$pid/stat"
+    # The name may contain spaces, parentheses or even line breaks: cut at the first "(" and the last ")"
+    local IFS=$' \t\n'
+    local stat_line="${lines[*]}"
+    [[ -n "$stat_line" ]] || return 1
+    local comm="${stat_line#*(}"
+    comm="${comm%)*}"
+
+    should_include_process "$comm" || return 1
+
+    # state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime
+    # priority nice num_threads itrealvalue starttime
+    local f=(${stat_line##*) })
+    local state="${f[0]}" ppid="${f[1]}" session="${f[3]}" utime="${f[11]}" stime="${f[12]}"
+    local priority="${f[15]}" nice="${f[16]}" num_threads="${f[17]}" starttime="${f[19]}"
+    local jiffies=$((utime + stime))
+
+    local uid=0 vmsize=0 vmrss=0 vmhwm=0 vmswap=0 rssanon=0 rssfile=0 rssshmem=0 vol_cs=0 nonvol_cs=0
+    local line value
+    mapfile -t lines 2>/dev/null < "/proc/$pid/status"
+    # Every process with the same number of lines has them in the same order, so the
+    # wanted line numbers are looked up once instead of scanning ~55 lines per process
+    local count=${#lines[@]} k
+    if [[ -z "${STATUS_LINES[$count]}" ]]; then
+        for k in "${!lines[@]}"; do
+            case "${lines[$k]}" in
+                Uid:*|VmSize:*|VmRSS:*|VmHWM:*|VmSwap:*|Rss*|voluntary_*|nonvoluntary_*) STATUS_LINES[$count]+="$k " ;;
+            esac
+        done
+    fi
+    for k in ${STATUS_LINES[$count]}; do
+        line="${lines[$k]}"
+        case "$line" in
+            Uid:*) value="${line#Uid:$'\t'}"; uid="${value%%$'\t'*}" ;;
+            VmSize:*) value="${line#*:}"; vmsize=$((${value% kB})) ;;
+            VmRSS:*) value="${line#*:}"; vmrss=$((${value% kB})) ;;
+            VmHWM:*) value="${line#*:}"; vmhwm=$((${value% kB})) ;;
+            VmSwap:*) value="${line#*:}"; vmswap=$((${value% kB})) ;;
+            RssAnon:*) value="${line#*:}"; rssanon=$((${value% kB})) ;;
+            RssFile:*) value="${line#*:}"; rssfile=$((${value% kB})) ;;
+            RssShmem:*) value="${line#*:}"; rssshmem=$((${value% kB})) ;;
+            voluntary_ctxt_switches:*) vol_cs="${line#*$'\t'}" ;;
+            nonvoluntary_ctxt_switches:*) nonvol_cs="${line#*$'\t'}" ;;
+        esac
+    done
+
+    local read_bytes=0 write_bytes=0 syscr=0 syscw=0
+    mapfile -t lines 2>/dev/null < "/proc/$pid/io"
+    for line in "${lines[@]}"; do
+        case "$line" in
+            syscr:*) syscr="${line#*: }" ;;
+            syscw:*) syscw="${line#*: }" ;;
+            read_bytes:*) read_bytes="${line#*: }" ;;
+            write_bytes:*) write_bytes="${line#*: }" ;;
+        esac
+    done
+
+    # Kernel threads have no command line, no executable and no open files
+    local cmdline="" process_path="" fd_count=0
+    if (( vmsize > 0 )); then
+        local args=() arg
+        if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then
+            mapfile -d '' -t args 2>/dev/null < "/proc/$pid/cmdline"
+        else
+            while IFS= read -r -d '' arg; do args+=("$arg"); done 2>/dev/null < "/proc/$pid/cmdline"
+        fi
+        cmdline="${args[*]}"
+        # Programs that rewrite their title leave long runs of blanks at the end
+        local blanks="                                                                "
+        while [[ "$cmdline" == *"$blanks" ]]; do cmdline="${cmdline%"$blanks"}"; done
+        while [[ "$cmdline" == *" " ]]; do cmdline="${cmdline%" "}"; done
+
+        local cached="${PATH_CACHE[$pid]}"
+        if [[ "$cached" == "$starttime:$comm|"* ]]; then
+            process_path="${cached#"$starttime:$comm|"}"
+        else
+            process_path=$(readlink "/proc/$pid/exe" 2>/dev/null)
+            PATH_CACHE[$pid]="$starttime:$comm|$process_path"
+        fi
+
+        local fds=("/proc/$pid/fd"/*)
+        [[ -e "${fds[0]}" || -L "${fds[0]}" ]] && fd_count=${#fds[@]}
     fi
 
-    # IMPORTANT: Call directly without $() to avoid subshell that would lose LAST_MEMORY_MEASUREMENTS updates
-    calculate_memory_leak_indicators "$pid" "$vmrss_mb" "$fd_count" "$current_time"
-    local memory_growth="$RETURN_MEMORY_GROWTH"
-    local fd_growth="$RETURN_FD_GROWTH"
-    local possible_leak="$RETURN_POSSIBLE_LEAK"
+    lookup_username "$uid"
+    local username="$RETURN_VALUE"
 
-    # Calculate uptime (cache boot_time)
-    if [[ -z "$BOOT_TIME" ]]; then
-        BOOT_TIME=$(awk '/btime/ {print $2}' /proc/stat)
-    fi
-    local start_epoch=$((BOOT_TIME + starttime / 100))
-    local uptime_seconds=$((cached_current_epoch - start_epoch))
-    local uptime_hours=$(fast_div "$uptime_seconds" 3600 2)
-    local start_time=$(date -d "@$start_epoch" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "")
-
-    # Get parent process name
     local parent_name=""
-    if [[ $ppid -gt 0 ]] && [[ -f "/proc/$ppid/comm" ]]; then
-        parent_name=$(cat "/proc/$ppid/comm" 2>/dev/null)
-        parent_name=${parent_name%$'\n'}  # Remove trailing newline
+    (( ppid > 0 )) && read -r parent_name 2>/dev/null < "/proc/$ppid/comm"
+
+    # Start time: seconds since the epoch, formatted once per process
+    local start_epoch=$((BOOT_TIME + starttime / CLOCK_TICKS))
+    local start_time="${START_CACHE[$pid]}"
+    if [[ "$start_time" == "$starttime|"* ]]; then
+        start_time="${start_time#*|}"
+    else
+        printf -v start_time '%(%Y-%m-%d %H:%M:%S)T' "$start_epoch"
+        START_CACHE[$pid]="$starttime|$start_time"
     fi
 
-    # Calculate page faults/sec (if previous measurement exists)
-    local pagefaults_sec=0
-    # TODO: Implement page faults rate calculation
+    # Rates since the previous sample. A different start time means the PID was reused.
+    local rss_x100=$((vmrss * 100 / 1024))
+    local cpu=0 read_kb=0 write_kb=0 read_ops=0 write_ops=0 mem_growth=0 fd_growth=0 leak=false
+    local last=(${LAST_SAMPLE[$pid]})
+    if [[ "${last[0]}" == "$starttime" ]] && (( now_ms > last[1] )); then
+        local dt=$((now_ms - last[1])) d
+        d=$((jiffies - last[2]));     (( d > 0 )) && cpu=$((d * 10000000 / (CLOCK_TICKS * NUM_PROCESSORS * dt)))
+        d=$((read_bytes - last[3]));  (( d > 0 )) && read_kb=$((d * 10000 / (1024 * dt)))
+        d=$((write_bytes - last[4])); (( d > 0 )) && write_kb=$((d * 10000 / (1024 * dt)))
+        d=$((syscr - last[5]));       (( d > 0 )) && read_ops=$((d * 10000 / dt))
+        d=$((syscw - last[6]));       (( d > 0 )) && write_ops=$((d * 10000 / dt))
+        mem_growth=$(((rss_x100 - last[7]) * 60000 / dt))
+        fd_growth=$(((fd_count - last[8]) * 6000000 / dt))
+        # More than 5 MB or 10 descriptors per minute (whole numbers)
+        (( mem_growth >= 600 || fd_growth >= 1100 )) && leak=true
+    fi
+    LAST_SAMPLE[$pid]="$starttime $now_ms $jiffies $read_bytes $write_bytes $syscr $syscw $rss_x100 $fd_count"
+    LAST_SEEN[$pid]=$CURRENT_ITERATION
 
-    # Output all fields (47 fields, hybrid mode specification)
-    # Write directly to file in one operation to avoid subshell overhead
-    local timestamp="$cached_timestamp"
+    # Growth is the only value that can be negative
+    local o_mg=0.00 o_fg=0.00
+    (( mem_growth )) && fixed o_mg "$mem_growth" 2
+    (( fd_growth )) && fixed o_fg "$fd_growth" 2
 
-    # Build complete CSV line (all 47 fields) and write once
-    echo "$timestamp,$comm,$pid,$ppid,$parent_name,$process_path,$cmdline,$is_warmup,$cpu_percent,$cpu_total_sec,$user_time_sec,$kernel_time_sec,$nice,$priority,$vmrss_mb,$rssanon_mb,$vmsize_mb,N/A,N/A,$vmhwm_mb,$pagefaults_sec,$memory_growth,$fd_growth,$possible_leak,$read_kb_sec,$write_kb_sec,0,$read_ops_sec,$write_ops_sec,$data_kb_sec,$num_threads,$fd_count,$start_time,$uptime_hours,$state,$session,$username,N/A,N/A,N/A,$nice,$state,$rssfile_mb,$rssshmem_mb,$vmswap_mb,$vol_cs,$nonvol_cs" >> "$output_file"
+    csv_quote "$comm"; comm="$RETURN_VALUE"
+    csv_quote "$parent_name"; parent_name="$RETURN_VALUE"
+    csv_quote "$process_path"; process_path="$RETURN_VALUE"
+    csv_quote "$cmdline"; cmdline="$RETURN_VALUE"
 
+    # All 50 fields, formatted by one printf: calling it once per value was a third of the run time.
+    # Values are integers scaled by 100 or 10. PageFaultsSec is not implemented on Linux and stays 0.
+    local data_kb=$((read_kb + write_kb)) up=$(((now_ms - starttime * 1000 / CLOCK_TICKS) / 36000))
+    local total=$((jiffies * 100 / CLOCK_TICKS)) user=$((utime * 100 / CLOCK_TICKS)) kernel=$((stime * 100 / CLOCK_TICKS))
+    rssanon=$((rssanon * 100 / 1024)) vmsize=$((vmsize * 100 / 1024)) vmhwm=$((vmhwm * 100 / 1024))
+    rssfile=$((rssfile * 100 / 1024)) rssshmem=$((rssshmem * 100 / 1024)) vmswap=$((vmswap * 100 / 1024))
+    local row
+    printf -v row '%s,%s,%s,%s,%s,%s,%s,%s,%d.%02d,%d.%02d,%d.%02d,%d.%02d,%s,%s,%d.%02d,%d.%02d,%d.%02d,N/A,N/A,%d.%02d,0,%s,%s,%s,%d.%d,%d.%d,0,%d.%d,%d.%d,%d.%d,%s,%s,%s,%d.%02d,%s,%s,%s,N/A,N/A,N/A,%s,%s,%d.%02d,%d.%02d,%d.%02d,%s,%s,%s,%s,%s' \
+        "$SAMPLE_TIMESTAMP" "$comm" "$pid" "$ppid" "$parent_name" "$process_path" "$cmdline" "$is_warmup" \
+        $((cpu / 100)) $((cpu % 100)) $((total / 100)) $((total % 100)) $((user / 100)) $((user % 100)) $((kernel / 100)) $((kernel % 100)) \
+        "$nice" "$priority" \
+        $((rss_x100 / 100)) $((rss_x100 % 100)) $((rssanon / 100)) $((rssanon % 100)) $((vmsize / 100)) $((vmsize % 100)) \
+        $((vmhwm / 100)) $((vmhwm % 100)) "$o_mg" "$o_fg" "$leak" \
+        $((read_kb / 10)) $((read_kb % 10)) $((write_kb / 10)) $((write_kb % 10)) \
+        $((read_ops / 10)) $((read_ops % 10)) $((write_ops / 10)) $((write_ops % 10)) $((data_kb / 10)) $((data_kb % 10)) \
+        "$num_threads" "$fd_count" "$start_time" $((up / 100)) $((up % 100)) "$state" "$session" "$username" "$nice" "$state" \
+        $((rssfile / 100)) $((rssfile % 100)) $((rssshmem / 100)) $((rssshmem % 100)) $((vmswap / 100)) $((vmswap % 100)) \
+        "$vol_cs" "$nonvol_cs" "$NUM_PROCESSORS" "${THREAD_MAX[$pid]}" "$CORE_PENDING"
+    OUTPUT_BUFFER+="$row"$'\n'
+    CORE_PENDING=""
     return 0
 }
 
@@ -876,7 +619,7 @@ write_csv_header() {
     local filepath="$1"
 
     cat > "$filepath" << 'EOF'
-Timestamp,ProcessName,ProcessID,ParentProcessID,ParentProcessName,ProcessPath,CommandLine,IsWarmup,CPUPercent,CPUTimeTotalSec,UserTimeSec,PrivilegedTimeSec,PriorityClass,BasePriority,WorkingSetMB,PrivateMemoryMB,VirtualMemoryMB,PagedMemoryMB,NonPagedMemoryMB,PeakWorkingSetMB,PageFaultsSec,MemoryGrowthMBPerMin,HandleGrowthPerMin,PossibleMemoryLeak,IOReadKBSec,IOWriteKBSec,IOOtherKBSec,IOReadOpsSec,IOWriteOpsSec,IODataKBSec,ThreadCount,HandleCount,StartTime,UptimeHours,Responding,SessionID,Owner,CompanyName,ProductVersion,ServiceNames,Nice,State,RssFileMB,RssShmemMB,SwapUsageMB,VoluntaryCtxtSwitches,NonvoluntaryCtxtSwitches
+Timestamp,ProcessName,ProcessID,ParentProcessID,ParentProcessName,ProcessPath,CommandLine,IsWarmup,CPUPercent,CPUTimeTotalSec,UserTimeSec,PrivilegedTimeSec,PriorityClass,BasePriority,WorkingSetMB,PrivateMemoryMB,VirtualMemoryMB,PagedMemoryMB,NonPagedMemoryMB,PeakWorkingSetMB,PageFaultsSec,MemoryGrowthMBPerMin,HandleGrowthPerMin,PossibleMemoryLeak,IOReadKBSec,IOWriteKBSec,IOOtherKBSec,IOReadOpsSec,IOWriteOpsSec,IODataKBSec,ThreadCount,HandleCount,StartTime,UptimeHours,Responding,SessionID,Owner,CompanyName,ProductVersion,ServiceNames,Nice,State,RssFileMB,RssShmemMB,SwapUsageMB,VoluntaryCtxtSwitches,NonvoluntaryCtxtSwitches,LogicalProcessors,MaxThreadCPUPercent,CoreCPUPercents
 EOF
 }
 
@@ -885,7 +628,7 @@ write_tsv_header() {
     local filepath="$1"
 
     cat > "$filepath" << 'EOF'
-Timestamp	ProcessName	ProcessID	ParentProcessID	ParentProcessName	ProcessPath	CommandLine	IsWarmup	CPUPercent	CPUTimeTotalSec	UserTimeSec	PrivilegedTimeSec	PriorityClass	BasePriority	WorkingSetMB	PrivateMemoryMB	VirtualMemoryMB	PagedMemoryMB	NonPagedMemoryMB	PeakWorkingSetMB	PageFaultsSec	MemoryGrowthMBPerMin	HandleGrowthPerMin	PossibleMemoryLeak	IOReadKBSec	IOWriteKBSec	IOOtherKBSec	IOReadOpsSec	IOWriteOpsSec	IODataKBSec	ThreadCount	HandleCount	StartTime	UptimeHours	Responding	SessionID	Owner	CompanyName	ProductVersion	ServiceNames	Nice	State	RssFileMB	RssShmemMB	SwapUsageMB	VoluntaryCtxtSwitches	NonvoluntaryCtxtSwitches
+Timestamp	ProcessName	ProcessID	ParentProcessID	ParentProcessName	ProcessPath	CommandLine	IsWarmup	CPUPercent	CPUTimeTotalSec	UserTimeSec	PrivilegedTimeSec	PriorityClass	BasePriority	WorkingSetMB	PrivateMemoryMB	VirtualMemoryMB	PagedMemoryMB	NonPagedMemoryMB	PeakWorkingSetMB	PageFaultsSec	MemoryGrowthMBPerMin	HandleGrowthPerMin	PossibleMemoryLeak	IOReadKBSec	IOWriteKBSec	IOOtherKBSec	IOReadOpsSec	IOWriteOpsSec	IODataKBSec	ThreadCount	HandleCount	StartTime	UptimeHours	Responding	SessionID	Owner	CompanyName	ProductVersion	ServiceNames	Nice	State	RssFileMB	RssShmemMB	SwapUsageMB	VoluntaryCtxtSwitches	NonvoluntaryCtxtSwitches	LogicalProcessors	MaxThreadCPUPercent	CoreCPUPercents
 EOF
 }
 
@@ -961,6 +704,10 @@ parse_arguments() {
                 GROUP_BY_NAME=true
                 shift
                 ;;
+            --per-core)
+                PER_CORE=true
+                shift
+                ;;
             --quiet)
                 QUIET_MODE=true
                 shift
@@ -1019,40 +766,44 @@ main_collection_loop() {
             ;;
     esac
 
+    # Byte-wise string matching is faster; file contents are copied through unchanged
+    local LC_ALL=C
+    NUM_PROCESSORS=$(nproc)
+    CLOCK_TICKS=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    BOOT_TIME=$(awk '/^btime/ {print $2}' /proc/stat)
+    if [[ "$PER_CORE" == true ]]; then
+        print_message "info" "Per-core collection enabled ($NUM_PROCESSORS logical processors)"
+    fi
+
     # Main loop
     for ((i=1; i<=TOTAL_ITERATIONS; i++)); do
         CURRENT_ITERATION=$i
         local interval_start=$(date +%s.%N)
-        local current_time="$interval_start"
         local is_warmup=false
         [[ $i -le 2 ]] && is_warmup=true
 
-        # Cache timestamp and epoch for this iteration (avoid calling date for every process)
-        local cached_timestamp=$(date '+%Y-%m-%d %H:%M:%S')
-        local cached_current_epoch=$(date +%s)
+        # One timestamp for every process of this sample
+        printf -v SAMPLE_TIMESTAMP '%(%Y-%m-%d %H:%M:%S)T' -1
 
-        # Collect all processes
-        local collected_count=0
+        if [[ "$PER_CORE" == true ]]; then
+            collect_core_usage
+            collect_thread_max
+        fi
+
+        # Collect all processes, then write the whole sample at once
+        local collected_count=0 pid_dir pid
+        OUTPUT_BUFFER=""
         for pid_dir in /proc/[0-9]*; do
-            [[ ! -d "$pid_dir" ]] && continue
-
-            local pid="${pid_dir##*/}"
-            local comm=""
-
-            # Read process name
-            if [[ -f "/proc/$pid/comm" ]]; then
-                comm=$(cat "/proc/$pid/comm" 2>/dev/null)
-                comm=${comm%$'\n'}  # Remove trailing newline
-            else
-                continue
+            if collect_process_metrics "${pid_dir##*/}" "$is_warmup"; then
+                collected_count=$((collected_count + 1))
             fi
+        done
+        printf '%s' "$OUTPUT_BUFFER" >> "$output_filepath"
 
-            # Check filtering conditions
-            should_include_process "$comm" || continue
-
-            # Collect metrics (writes directly to file, no subshell)
-            if collect_process_metrics "$pid" "$is_warmup" "$current_time" "$cached_timestamp" "$cached_current_epoch" "$output_filepath"; then
-                ((collected_count++))
+        # Forget processes that have ended, so memory does not grow on long runs
+        for pid in "${!LAST_SAMPLE[@]}"; do
+            if [[ "${LAST_SEEN[$pid]}" != "$i" ]]; then
+                unset "LAST_SAMPLE[$pid]" "LAST_SEEN[$pid]" "PATH_CACHE[$pid]" "START_CACHE[$pid]"
             fi
         done
 

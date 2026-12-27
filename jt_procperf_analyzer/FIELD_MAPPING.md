@@ -2,7 +2,7 @@
 
 此文件詳細說明 Windows 版本（PowerShell）與 Linux 版本（Bash）之間的欄位對照關係。
 
-## 📊 完整欄位對照表（44 欄位）
+## 📊 完整欄位對照表（50 欄位）
 
 | # | 欄位名稱 | Windows 來源 | Linux 來源 | 差異說明 |
 |---|---------|------------|----------|---------|
@@ -53,6 +53,11 @@
 | 45 | **SwapUsageMB** | `N/A` (Linux 專屬) | `VmSwap / 1024` | 🆕 Linux 專屬 |
 | 46 | **VoluntaryCtxtSwitches** | `N/A` (Linux 專屬) | `voluntary_ctxt_switches` | 🆕 Linux 專屬 |
 | 47 | **NonvoluntaryCtxtSwitches** | `N/A` (Linux 專屬) | `nonvoluntary_ctxt_switches` | 🆕 Linux 專屬 |
+| 48 | **LogicalProcessors** | `NUMBER_OF_PROCESSORS` | `/proc/stat` 的核心數 | ✅ 完全相同 |
+| 49 | **MaxThreadCPUPercent** | 各執行緒 CPU 時間差值取最大 | `/proc/[pid]/task/[tid]/stat` 差值取最大 | ✅ 一顆核心 = 100% |
+| 50 | **CoreCPUPercents** | 各邏輯處理器的使用率 | `/proc/stat` 的 `cpuN` 差值 | ✅ 格式相同 |
+
+> 第 48～50 欄接在各平台原有欄位的後面：Windows 是第 41～43 欄，Linux 是第 48～50 欄。請用欄位名稱取值，不要用位置。
 
 ---
 
@@ -188,9 +193,28 @@
 
 ---
 
+## 🧮 CPU 核心相關欄位
+
+### **LogicalProcessors** (欄位 48)
+- **說明**: 邏輯處理器數量，也就是 `CPUPercent` 計算時除以的數字，一律會寫入
+- **用途**: `CPUPercent × LogicalProcessors` 就是以一顆核心為 100% 的數值
+
+### **MaxThreadCPUPercent** (欄位 49)
+- **說明**: 該 Process 最忙的一條執行緒的使用率，一顆核心為 100%；讀不到時是空的，不是 0
+- **條件**: 需要 `-PerCore` 或 `--per-core`
+- **用途**: 長時間接近 100% 代表有一條執行緒用滿一顆核心，增加核心數不會變快
+
+### **CoreCPUPercents** (欄位 50)
+- **說明**: 整台主機各核心的使用率，格式 `0=12.5;1=98.0`，只寫在每次取樣的第一列
+- **條件**: 需要 `-PerCore` 或 `--per-core`
+- **多處理器群組**: Windows 上核心名稱是 `群組/核心`，例如 `1/0=35.2`
+- **限制**: 沒有「某支 Process 在各核心各用多少」的資料，系統計數器不提供
+
+---
+
 ## 📋 跨平台分析建議
 
-### 可直接比較的欄位（26 個）
+### 可直接比較的欄位（29 個）
 
 這些欄位在兩個平台上意義相同，可以直接比較：
 
@@ -200,7 +224,8 @@ ProcessPath, CommandLine, CPUPercent, CPUTimeTotalSec, UserTimeSec,
 PrivilegedTimeSec, WorkingSetMB, VirtualMemoryMB, PeakWorkingSetMB,
 MemoryGrowthMBPerMin, PossibleMemoryLeak, IOReadKBSec, IOWriteKBSec,
 IOReadOpsSec, IOWriteOpsSec, IODataKBSec, ThreadCount, StartTime,
-UptimeHours, SessionID, Owner
+UptimeHours, SessionID, Owner,
+LogicalProcessors, MaxThreadCPUPercent, CoreCPUPercents
 ```
 
 ### 需要轉換的欄位（5 個）
@@ -271,17 +296,17 @@ Linux 記憶體欄位：
 
 ## 📊 CSV 標頭對照
 
-### Windows 版本（37 欄位）
+### Windows 版本（43 欄位）
 ```csv
-Timestamp,ProcessName,ProcessID,...,Owner,CompanyName,ProductVersion,ServiceNames
+Timestamp,ProcessName,ProcessID,...,Owner,CompanyName,ProductVersion,ServiceNames,LogicalProcessors,MaxThreadCPUPercent,CoreCPUPercents
 ```
 
-### Linux 版本（44 欄位）
+### Linux 版本（50 欄位）
 ```csv
-Timestamp,ProcessName,ProcessID,...,Owner,CompanyName,ProductVersion,ServiceNames,Nice,State,RssFileMB,RssShmemMB,SwapUsageMB,VoluntaryCtxtSwitches,NonvoluntaryCtxtSwitches
+Timestamp,ProcessName,ProcessID,...,Owner,CompanyName,ProductVersion,ServiceNames,Nice,State,RssFileMB,RssShmemMB,SwapUsageMB,VoluntaryCtxtSwitches,NonvoluntaryCtxtSwitches,LogicalProcessors,MaxThreadCPUPercent,CoreCPUPercents
 ```
 
-**相容性：** Linux 版本的前 37 個欄位與 Windows 完全相同，可用相同工具分析前 37 欄。
+**相容性：** Linux 版本的前 40 個欄位與 Windows 完全相同，最後三個 CPU 核心欄位的名稱與格式也相同。
 
 ---
 
