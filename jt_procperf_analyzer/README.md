@@ -10,6 +10,11 @@
 - 🐛 修正 `CPUPercent` 只記到一小段時間，改成整個取樣間隔的平均
 - 🐛 修正 `ServiceNames` 一直是空的
 
+### Linux v1.1.1 (2026-12-28)
+- 🐛 修正 `-f json`、`-f tsv` 寫出來其實是逗號分隔
+- 🐛 修正 `--min-cpu`、`--min-memory`、`--group-by-name` 沒有作用
+- ✅ 選項後面漏打數值時會提示，不再卡住
+
 ### Linux v1.1.0 (2026-12-27)
 - 🆕 **依 CPU 核心收集**：加上 `--per-core`，新增欄位與 Windows 版相同
 - ✅ 大幅降低收集時的 CPU 用量：全部用 Bash 內建功能讀 `/proc`，不再啟動外部程式
@@ -37,7 +42,7 @@
 | 平台 | 腳本檔案 | 狀態 | 最新更新 |
 |-----|---------|------|---------|
 | **Windows** | `jt_procperf_analyzer.ps1` | ✅ v2.12.0 | 🆕 依 CPU 核心收集 |
-| **Linux** | `jt_procperf_analyzer.sh` | ✅ v1.1.0 | 🆕 依 CPU 核心收集 |
+| **Linux** | `jt_procperf_analyzer.sh` | ✅ v1.1.1 | 🆕 依 CPU 核心收集 |
 | **欄位對照** | [欄位對照表](./FIELD_MAPPING.md) | ✅ 完整 | 共用欄位＋Linux 專屬欄位 |
 
 ---
@@ -165,7 +170,7 @@ bash jt_procperf_analyzer.sh -f json -o "/var/log/perf"
 bash jt_procperf_analyzer.sh --include "nginx" --match-mode wildcard
 
 # 監控多個 Process
-bash jt_procperf_analyzer.sh --include "nginx,mysql,redis"
+bash jt_procperf_analyzer.sh --include nginx --include mysql --include redis
 ```
 
 ### 範例 2: 效能門檻篩選
@@ -181,7 +186,7 @@ bash jt_procperf_analyzer.sh --include "nginx,mysql,redis"
 
 **Linux:**
 ```bash
-# 只收集 CPU > 5% 的 Process
+# 只收集 CPU 5% 以上的 Process（前兩次取樣不篩 CPU）
 bash jt_procperf_analyzer.sh --min-cpu 5
 
 # 結合 CPU 與記憶體門檻
@@ -339,41 +344,12 @@ bash jt_procperf_analyzer.sh -d 1 -i 5
 
 ### JSON 格式
 
+每行一個 JSON 物件（JSON Lines），第一行是以 `#` 開頭的說明：
+
 ```json
-{
-  "Metadata": {
-    "CollectionStart": "2025-12-13 14:30:00",
-    "CollectionEnd": "2025-12-13 15:30:00",
-    "DurationMinutes": 60,
-    "IntervalSeconds": 10,
-    "TotalSamples": 1234,
-    "Parameters": {
-      "IncludeProcesses": ["chrome"],
-      "ExcludeProcesses": [],
-      "MatchMode": "Wildcard",
-      "MinimumCPU": 0,
-      "MinimumMemoryMB": 0
-    }
-  },
-  "Metrics": [
-    {
-      "Timestamp": "2025-12-13 14:30:00",
-      "ProcessName": "chrome",
-      "ProcessID": 12345,
-      "CPUPercent": 15.23,
-      "WorkingSetMB": 512.45,
-      "PrivateMemoryMB": 480.12,
-      "IOReadKBSec": 123.45,
-      "IOWriteKBSec": 56.78,
-      "ThreadCount": 42,
-      "HandleCount": 1234,
-      "MemoryGrowthMBPerMin": 2.5,
-      "HandleGrowthPerMin": 5,
-      "PossibleMemoryLeak": false,
-      ...
-    }
-  ]
-}
+# METADATA: {"CollectionStart":"2025-12-13 14:30:00","DurationMinutes":60,"IntervalSeconds":10, ...}
+{"Timestamp":"2025-12-13 14:30:00","ProcessName":"chrome","ProcessID":12345,"CPUPercent":15.23,"WorkingSetMB":512.45, ...}
+{"Timestamp":"2025-12-13 14:30:00","ProcessName":"nginx","ProcessID":2345,"CPUPercent":1.02,"WorkingSetMB":48.10, ...}
 ```
 
 ### CSV 格式
@@ -455,26 +431,28 @@ Timestamp,ProcessName,ProcessID,CPUPercent,WorkingSetMB,PrivateMemoryMB,...
 
 ```powershell
 # 讀取 JSON 檔案
-$Data = Get-Content -Path "process_metrics_20251213_143000.json" | ConvertFrom-Json
+$Data = Get-Content -Path "process_metrics_20251213_143000.json" -Encoding UTF8 |
+    Where-Object { $_ -notlike "#*" } | ForEach-Object { $_ | ConvertFrom-Json }
 
 # 找出可疑的記憶體洩漏 Process
-$LeakProcesses = $Data.Metrics | Where-Object { $_.PossibleMemoryLeak -eq $true } |
+$LeakProcesses = $Data | Where-Object { $_.PossibleMemoryLeak -eq $true } |
     Group-Object -Property ProcessName |
     Select-Object Name, Count
 
 $LeakProcesses | Format-Table -AutoSize
 
 # 繪製特定 Process 的記憶體趨勢圖（需要額外模組）
-$ChromeData = $Data.Metrics | Where-Object { $_.ProcessName -eq "chrome" }
+$ChromeData = $Data | Where-Object { $_.ProcessName -eq "chrome" }
 $ChromeData | Select-Object Timestamp, WorkingSetMB | Export-Csv -Path "chrome_memory.csv" -NoTypeInformation
 ```
 
 ### 2. 找出 CPU 使用率最高的 Process
 
 ```powershell
-$Data = Get-Content -Path "process_metrics_20251213_143000.json" | ConvertFrom-Json
+$Data = Get-Content -Path "process_metrics_20251213_143000.json" -Encoding UTF8 |
+    Where-Object { $_ -notlike "#*" } | ForEach-Object { $_ | ConvertFrom-Json }
 
-$TopCPU = $Data.Metrics |
+$TopCPU = $Data |
     Group-Object -Property ProcessName |
     ForEach-Object {
         [PSCustomObject]@{
@@ -491,9 +469,10 @@ $TopCPU | Format-Table -AutoSize
 ### 3. I/O 密集型 Process 分析
 
 ```powershell
-$Data = Get-Content -Path "process_metrics_20251213_143000.json" | ConvertFrom-Json
+$Data = Get-Content -Path "process_metrics_20251213_143000.json" -Encoding UTF8 |
+    Where-Object { $_ -notlike "#*" } | ForEach-Object { $_ | ConvertFrom-Json }
 
-$TopIO = $Data.Metrics |
+$TopIO = $Data |
     Group-Object -Property ProcessName |
     ForEach-Object {
         [PSCustomObject]@{
@@ -649,7 +628,7 @@ Restart-Service -Name "Winmgmt" -Force
 - **作者**: Jason Cheng (Jason Tools)
 - **版本**:
   - Windows: v2.12.0 (2026-12-27) - 依 CPU 核心收集、降低 CPU 用量
-  - Linux: v1.1.0 (2026-12-27) - 依 CPU 核心收集、降低 CPU 用量
+  - Linux: v1.1.1 (2026-12-28) - 修正 JSON／TSV 輸出與篩選參數
 
 ### 意見回饋與問題回報
 

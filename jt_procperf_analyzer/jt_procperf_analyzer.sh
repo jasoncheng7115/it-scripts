@@ -5,7 +5,7 @@
 ################################################################################
 #
 # Name:     JT Process Performance Analyzer (Linux Version)
-# Version:  1.1.0
+# Version:  1.1.1
 # Author:   Jason Cheng (Jason Tools)
 # Date:     2026-12-27
 # Purpose:  Linux Process performance monitoring and analysis tool
@@ -27,8 +27,8 @@
 ################################################################################
 
 # Version information
-readonly VERSION="1.1.0"
-readonly VERSION_NOTE="Per-core CPU usage (--per-core), collection no longer spawns external programs"
+readonly VERSION="1.1.1"
+readonly VERSION_NOTE="JSON and TSV output, --min-cpu, --min-memory and --group-by-name now work"
 readonly VERSION_DATE="2026-12-27"
 readonly AUTHOR="Jason Cheng (Jason Tools)"
 
@@ -49,7 +49,7 @@ OUTPUT_FILENAME=""
 INCLUDE_PROCESSES=()
 EXCLUDE_PROCESSES=()
 MATCH_MODE="wildcard"
-MINIMUM_CPU=0.1
+MINIMUM_CPU=0
 MINIMUM_MEMORY_MB=0
 QUIET_MODE=false
 DEBUG_MODE=false
@@ -120,7 +120,7 @@ print_message() {
 show_help() {
     cat << 'EOF'
 ================================================================================
-  JT Process Performance Analyzer (Linux) v1.1.0
+  JT Process Performance Analyzer (Linux) v1.1.1
   Author: Jason Cheng (Jason Tools)
 ================================================================================
 
@@ -141,10 +141,12 @@ Common Options:
   --exclude <name>             Exclude process (can be repeated)
   --match-mode <mode>          Match mode: exact, wildcard, regex (default: wildcard)
 
-  --min-cpu <percent>          Only collect CPU > N% processes (no default, collects all)
-  --min-memory <MB>            Only collect memory > N MB processes (no default, collects all)
+  --min-cpu <percent>          Only collect processes using at least N% CPU (default: all).
+                               The first two samples are never filtered by CPU.
+  --min-memory <MB>            Only collect processes using at least N MB (default: all)
 
-  --group-by-name              Merge multiple instances by process name
+  --group-by-name              Merge processes with the same name into one row
+                               (sums usage; MaxThreadCPUPercent keeps the highest)
   --per-core                   Also collect usage of every CPU core, and the busiest
                                thread of every process (see "Per-core fields")
   --quiet                      Quiet mode (no progress output)
@@ -164,7 +166,7 @@ Examples:
   # Find a process that saturates a single core
   ./jt_procperf_analyzer.sh -d 30 -i 15 --per-core
 
-  # Only monitor high CPU processes (>5%)
+  # Only monitor high CPU processes (5% or more)
   ./jt_procperf_analyzer.sh --min-cpu 5 -d 120
 
 Field Description:
@@ -277,16 +279,15 @@ get_output_filepath() {
 # Process Information Reading Functions
 ################################################################################
 
-# Quote a CSV field when it contains a comma, a quote or a line break
-# (command lines often do; unquoted they shift every column after them)
-csv_quote() {
-    local s="$1"
-    if [[ "$s" == *[,\"$'\n\r']* ]]; then
-        [[ "$s" == *$'\n'* ]] && s="${s//$'\n'/ }"
-        [[ "$s" == *$'\r'* ]] && s="${s//$'\r'/ }"
-        s="\"${s//\"/\"\"}\""
+# Values are separated by \037 in OUTPUT_BUFFER, one process per line,
+# so names and command lines must not contain line breaks or \037
+one_line() {
+    RETURN_VALUE="$1"
+    if [[ "$1" == *[$'\n\r\037']* ]]; then
+        RETURN_VALUE="${RETURN_VALUE//$'\n'/ }"
+        RETURN_VALUE="${RETURN_VALUE//$'\r'/ }"
+        RETURN_VALUE="${RETURN_VALUE//$'\037'/ }"
     fi
-    RETURN_VALUE="$s"
 }
 
 # Usage of every core since the previous call -> CORE_PENDING ("0=12.5;1=100.0")
@@ -577,15 +578,19 @@ collect_process_metrics() {
     LAST_SAMPLE[$pid]="$starttime $now_ms $jiffies $read_bytes $write_bytes $syscr $syscw $rss_x100 $fd_count"
     LAST_SEEN[$pid]=$CURRENT_ITERATION
 
+    # Thresholds. The first two samples have no reliable CPU% yet, so they are kept (same as Windows).
+    (( vmrss * 100 < MINIMUM_MEMORY_X100 * 1024 )) && return 1
+    (( CURRENT_ITERATION > 2 && cpu < MINIMUM_CPU_X100 )) && return 1
+
     # Growth is the only value that can be negative
     local o_mg=0.00 o_fg=0.00
     (( mem_growth )) && fixed o_mg "$mem_growth" 2
     (( fd_growth )) && fixed o_fg "$fd_growth" 2
 
-    csv_quote "$comm"; comm="$RETURN_VALUE"
-    csv_quote "$parent_name"; parent_name="$RETURN_VALUE"
-    csv_quote "$process_path"; process_path="$RETURN_VALUE"
-    csv_quote "$cmdline"; cmdline="$RETURN_VALUE"
+    one_line "$comm"; comm="$RETURN_VALUE"
+    one_line "$parent_name"; parent_name="$RETURN_VALUE"
+    one_line "$process_path"; process_path="$RETURN_VALUE"
+    one_line "$cmdline"; cmdline="$RETURN_VALUE"
 
     # All 50 fields, formatted by one printf: calling it once per value was a third of the run time.
     # Values are integers scaled by 100 or 10. PageFaultsSec is not implemented on Linux and stays 0.
@@ -594,7 +599,7 @@ collect_process_metrics() {
     rssanon=$((rssanon * 100 / 1024)) vmsize=$((vmsize * 100 / 1024)) vmhwm=$((vmhwm * 100 / 1024))
     rssfile=$((rssfile * 100 / 1024)) rssshmem=$((rssshmem * 100 / 1024)) vmswap=$((vmswap * 100 / 1024))
     local row
-    printf -v row '%s,%s,%s,%s,%s,%s,%s,%s,%d.%02d,%d.%02d,%d.%02d,%d.%02d,%s,%s,%d.%02d,%d.%02d,%d.%02d,N/A,N/A,%d.%02d,0,%s,%s,%s,%d.%d,%d.%d,0,%d.%d,%d.%d,%d.%d,%s,%s,%s,%d.%02d,%s,%s,%s,N/A,N/A,N/A,%s,%s,%d.%02d,%d.%02d,%d.%02d,%s,%s,%s,%s,%s' \
+    printf -v row '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%d.%02d\037%d.%02d\037%d.%02d\037%d.%02d\037%s\037%s\037%d.%02d\037%d.%02d\037%d.%02d\037N/A\037N/A\037%d.%02d\0370\037%s\037%s\037%s\037%d.%d\037%d.%d\0370\037%d.%d\037%d.%d\037%d.%d\037%s\037%s\037%s\037%d.%02d\037%s\037%s\037%s\037N/A\037N/A\037N/A\037%s\037%s\037%d.%02d\037%d.%02d\037%d.%02d\037%s\037%s\037%s\037%s\037%s' \
         "$SAMPLE_TIMESTAMP" "$comm" "$pid" "$ppid" "$parent_name" "$process_path" "$cmdline" "$is_warmup" \
         $((cpu / 100)) $((cpu % 100)) $((total / 100)) $((total % 100)) $((user / 100)) $((user % 100)) $((kernel / 100)) $((kernel % 100)) \
         "$nice" "$priority" \
@@ -614,51 +619,136 @@ collect_process_metrics() {
 # Output Functions
 ################################################################################
 
+readonly FIELD_NAMES="Timestamp,ProcessName,ProcessID,ParentProcessID,ParentProcessName,ProcessPath,CommandLine,IsWarmup,CPUPercent,CPUTimeTotalSec,UserTimeSec,PrivilegedTimeSec,PriorityClass,BasePriority,WorkingSetMB,PrivateMemoryMB,VirtualMemoryMB,PagedMemoryMB,NonPagedMemoryMB,PeakWorkingSetMB,PageFaultsSec,MemoryGrowthMBPerMin,HandleGrowthPerMin,PossibleMemoryLeak,IOReadKBSec,IOWriteKBSec,IOOtherKBSec,IOReadOpsSec,IOWriteOpsSec,IODataKBSec,ThreadCount,HandleCount,StartTime,UptimeHours,Responding,SessionID,Owner,CompanyName,ProductVersion,ServiceNames,Nice,State,RssFileMB,RssShmemMB,SwapUsageMB,VoluntaryCtxtSwitches,NonvoluntaryCtxtSwitches,LogicalProcessors,MaxThreadCPUPercent,CoreCPUPercents"
+
 # Write CSV header
 write_csv_header() {
-    local filepath="$1"
-
-    cat > "$filepath" << 'EOF'
-Timestamp,ProcessName,ProcessID,ParentProcessID,ParentProcessName,ProcessPath,CommandLine,IsWarmup,CPUPercent,CPUTimeTotalSec,UserTimeSec,PrivilegedTimeSec,PriorityClass,BasePriority,WorkingSetMB,PrivateMemoryMB,VirtualMemoryMB,PagedMemoryMB,NonPagedMemoryMB,PeakWorkingSetMB,PageFaultsSec,MemoryGrowthMBPerMin,HandleGrowthPerMin,PossibleMemoryLeak,IOReadKBSec,IOWriteKBSec,IOOtherKBSec,IOReadOpsSec,IOWriteOpsSec,IODataKBSec,ThreadCount,HandleCount,StartTime,UptimeHours,Responding,SessionID,Owner,CompanyName,ProductVersion,ServiceNames,Nice,State,RssFileMB,RssShmemMB,SwapUsageMB,VoluntaryCtxtSwitches,NonvoluntaryCtxtSwitches,LogicalProcessors,MaxThreadCPUPercent,CoreCPUPercents
-EOF
+    printf '%s\n' "$FIELD_NAMES" > "$1"
 }
 
 # Write TSV header
 write_tsv_header() {
-    local filepath="$1"
+    printf '%s\n' "${FIELD_NAMES//,/$'\t'}" > "$1"
+}
 
-    cat > "$filepath" << 'EOF'
-Timestamp	ProcessName	ProcessID	ParentProcessID	ParentProcessName	ProcessPath	CommandLine	IsWarmup	CPUPercent	CPUTimeTotalSec	UserTimeSec	PrivilegedTimeSec	PriorityClass	BasePriority	WorkingSetMB	PrivateMemoryMB	VirtualMemoryMB	PagedMemoryMB	NonPagedMemoryMB	PeakWorkingSetMB	PageFaultsSec	MemoryGrowthMBPerMin	HandleGrowthPerMin	PossibleMemoryLeak	IOReadKBSec	IOWriteKBSec	IOOtherKBSec	IOReadOpsSec	IOWriteOpsSec	IODataKBSec	ThreadCount	HandleCount	StartTime	UptimeHours	Responding	SessionID	Owner	CompanyName	ProductVersion	ServiceNames	Nice	State	RssFileMB	RssShmemMB	SwapUsageMB	VoluntaryCtxtSwitches	NonvoluntaryCtxtSwitches	LogicalProcessors	MaxThreadCPUPercent	CoreCPUPercents
-EOF
+# Turn OUTPUT_BUFFER into CSV, TSV or JSON Lines, merging by process name when asked.
+# One awk per sample. Plain POSIX awk: gawk, mawk and busybox all work.
+format_rows() {
+    printf '%s' "$OUTPUT_BUFFER" | LC_ALL=C awk -v format="$OUTPUT_FORMAT" -v group="$GROUP_BY_NAME" -v names="$FIELD_NAMES" '
+        function csv(v) {
+            if (v ~ /[,"]/) { gsub(/"/, "\"\"", v); return "\"" v "\"" }
+            return v
+        }
+        function json(v,    i, c, out) {
+            if (v ~ /[\001-\037\177"\\]/) {
+                out = ""
+                for (i = 1; i <= length(v); i++) {
+                    c = substr(v, i, 1)
+                    if (c == "\"" || c == "\\") out = out "\\" c
+                    else if (c in control) out = out control[c]
+                    else out = out c
+                }
+                v = out
+            }
+            return "\"" v "\""
+        }
+        function emit(    i, v, line) {
+            line = ""
+            for (i = 1; i <= count; i++) {
+                v = value[i]
+                if (format == "JSON") {
+                    if (i in text || v !~ /^(-?[0-9]+(\.[0-9]+)?|true|false)$/) v = json(v)
+                    v = json(name[i]) ":" v
+                }
+                else if (format == "TSV") gsub(/\t/, " ", v)
+                else v = csv(v)
+                line = line (i > 1 ? (format == "TSV" ? "\t" : ",") : "") v
+            }
+            print (format == "JSON" ? "{" line "}" : line)
+        }
+        BEGIN {
+            FS = "\037"
+            count = split(names, name, ",")
+            for (i = 1; i <= count; i++) at[name[i]] = i
+            # Always text in JSON, even when a process is called "123"
+            n = split("Timestamp,ProcessName,ParentProcessName,ProcessPath,CommandLine,StartTime,Responding,Owner,State", t, ",")
+            for (i = 1; i <= n; i++) text[at[t[i]]] = 1
+            for (i = 1; i < 32; i++) control[sprintf("%c", i)] = sprintf("\\u%04x", i)
+            control[sprintf("%c", 127)] = "\\u007f"
+            n = split("CPUPercent,CPUTimeTotalSec,UserTimeSec,PrivilegedTimeSec,WorkingSetMB,PrivateMemoryMB,VirtualMemoryMB,PeakWorkingSetMB,MemoryGrowthMBPerMin,HandleGrowthPerMin,RssFileMB,RssShmemMB,SwapUsageMB", t, ",")
+            for (i = 1; i <= n; i++) sum[at[t[i]]] = "%.2f"
+            n = split("IOReadKBSec,IOWriteKBSec,IOReadOpsSec,IOWriteOpsSec,IODataKBSec", t, ",")
+            for (i = 1; i <= n; i++) sum[at[t[i]]] = "%.1f"
+            n = split("ThreadCount,HandleCount,VoluntaryCtxtSwitches,NonvoluntaryCtxtSwitches", t, ",")
+            for (i = 1; i <= n; i++) sum[at[t[i]]] = "%.0f"
+            pn = at["ProcessName"]; thread = at["MaxThreadCPUPercent"]; owner = at["Owner"]
+            leak = at["PossibleMemoryLeak"]; start = at["StartTime"]; uptime = at["UptimeHours"]
+        }
+        group != "true" { for (i = 1; i <= count; i++) value[i] = $i; emit(); next }
+        !($pn in size) {
+            order[++groups] = $pn; size[$pn] = 1; owners[$pn] = "; " $owner "; "
+            for (i = 1; i <= count; i++) merged[$pn, i] = $i
+            next
+        }
+        {
+            k = $pn; size[k]++
+            for (i in sum) merged[k, i] += $i
+            merged[k, uptime] += $uptime
+            if ($thread != "" && (merged[k, thread] == "" || $thread + 0 > merged[k, thread] + 0)) merged[k, thread] = $thread
+            if ($leak == "true") merged[k, leak] = "true"
+            if ($start < merged[k, start]) merged[k, start] = $start
+            if (index(owners[k], "; " $owner "; ") == 0) {
+                owners[k] = owners[k] $owner "; "; merged[k, owner] = merged[k, owner] "; " $owner
+            }
+        }
+        END {
+            for (g = 1; g <= groups; g++) {
+                k = order[g]
+                for (i = 1; i <= count; i++) value[i] = merged[k, i]
+                if (size[k] > 1) {
+                    for (i in sum) value[i] = sprintf(sum[i], value[i])
+                    value[uptime] = sprintf("%.2f", value[uptime] / size[k])
+                    value[at["ProcessID"]] = "Multiple (" size[k] ")"
+                    value[at["ParentProcessID"]] = "Various"
+                    value[at["ParentProcessName"]] = "Various"
+                    value[at["CommandLine"]] = "Multiple instances"
+                }
+                emit()
+            }
+        }'
 }
 
 # Write JSON metadata
 write_json_metadata() {
     local filepath="$1"
 
-    local metadata_json=$(cat <<METADATA_JSON
-{
-  "CollectionStart": "$START_TIME",
-  "DurationMinutes": $DURATION_MINUTES,
-  "IntervalSeconds": $INTERVAL_SECONDS,
-  "Version": "$VERSION",
-  "Platform": "Linux",
-  "Hostname": "$(hostname)",
-  "KernelVersion": "$(uname -r)"
-}
-METADATA_JSON
-    )
-
-    echo "# METADATA: $metadata_json" > "$filepath"
+    # One line: readers skip lines that start with "#", and every other line is one JSON object
+    printf '# METADATA: {"CollectionStart":"%s","DurationMinutes":%d,"IntervalSeconds":%d,"Version":"%s","Platform":"Linux","Hostname":"%s","KernelVersion":"%s"}\n' \
+        "$START_TIME" "$DURATION_MINUTES" "$INTERVAL_SECONDS" "$VERSION" "$(uname -n)" "$(uname -r)" > "$filepath"
 }
 
 ################################################################################
 # Main Execution Flow
 ################################################################################
 
+# "5" -> 500, "0.25" -> 25; fails when it is not a plain number
+to_x100() {
+    [[ "$1" =~ ^([0-9]+)(\.([0-9]+))?$ ]] || return 1
+    local decimals="${BASH_REMATCH[3]}00"
+    RETURN_VALUE=$((10#${BASH_REMATCH[1]} * 100 + 10#${decimals:0:2}))
+}
+
 # Parse arguments
 parse_arguments() {
     while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -d|--duration|-i|--interval|-f|--format|-o|--output|--include|--exclude|--match-mode|--min-cpu|--min-memory)
+                if [[ $# -lt 2 ]]; then
+                    print_message "error" "Option $1 needs a value"
+                    exit 1
+                fi
+                ;;
+        esac
         case "$1" in
             -h|--help)
                 show_help
@@ -735,6 +825,12 @@ parse_arguments() {
         exit 1
     fi
 
+    # Thresholds are compared as integers scaled by 100
+    to_x100 "$MINIMUM_CPU" || { print_message "error" "--min-cpu must be a number, such as 5 or 0.5"; exit 1; }
+    MINIMUM_CPU_X100="$RETURN_VALUE"
+    to_x100 "$MINIMUM_MEMORY_MB" || { print_message "error" "--min-memory must be a number of MB, such as 50"; exit 1; }
+    MINIMUM_MEMORY_X100="$RETURN_VALUE"
+
     case "${OUTPUT_FORMAT^^}" in
         CSV|JSON|TSV) ;;
         *)
@@ -798,7 +894,7 @@ main_collection_loop() {
                 collected_count=$((collected_count + 1))
             fi
         done
-        printf '%s' "$OUTPUT_BUFFER" >> "$output_filepath"
+        [[ -n "$OUTPUT_BUFFER" ]] && format_rows >> "$output_filepath"
 
         # Forget processes that have ended, so memory does not grow on long runs
         for pid in "${!LAST_SAMPLE[@]}"; do
